@@ -119,9 +119,9 @@ export function computeCoverageAnalysis(
   const hexEfficiency = 0.9069;
   const minNodes = Math.max(1, Math.ceil(dims.area_km2 / (coveragePerNode * hexEfficiency)));
 
-  // Hex grid spacing: distance between node centers for full coverage
-  // For hex tiling with radius R: spacing = R × √3
-  const gridSpacingM = effectiveR * Math.sqrt(3);
+  // Hex grid spacing: distance between node centers for 5% overlap at -85 dBm
+  // Optimal spacing = 2 * R * 0.95 = 1.9 * R (diameter minus 5% overlap)
+  const gridSpacingM = effectiveR * 2 * 0.95;
 
   // Generate hex grid positions
   const rawGrid = generateHexGrid(aoCoords, gridSpacingM);

@@ -463,12 +463,15 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
     }
   }
 
-  // Find the best next AP position within the AO using proper propagation-based placement
+  // Find the best next AP position within the AO using propagation-based placement
   // Algorithm:
   // 1. First AP: place at AO center
-  // 2. Find -85 dBm coverage edge (reliable range R)
-  // 3. Next AP: place at distance R from nearest AP, in direction of uncovered AO area
-  // 4. Repeat until AO is covered to -85 dBm
+  // 2. Run propagation: R = radius to -85 dBm edge
+  // 3. Check if entire AO is covered (signal >= -85 dBm everywhere)
+  // 4. If uncovered areas exist: place next AP at distance 2*R*0.95 from nearest AP
+  //    (this creates 5% overlap at the -85 dBm boundaries)
+  // 5. Never place where signal > -80 dBm (already well covered)
+  // 6. Repeat until AO is fully covered
   const suggestNextPosition = useCallback((): LatLng | null => {
     if (!ao?.coordinates || ao.coordinates.length < 3 || !radio || !environment) {
       return null;
@@ -476,7 +479,7 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
 
     const coords = ao.coordinates;
     const allPlacedNodes = [...designNodes, ...manualNodes];
-    const R = reliableRange; // Distance to -85 dBm signal level
+    const R = reliableRange; // Radius to -85 dBm signal level
 
     // Step 1: If no nodes yet, place at AO center
     if (allPlacedNodes.length === 0) {
@@ -485,13 +488,20 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
       return { lat: sumLat / coords.length, lng: sumLng / coords.length };
     }
 
+    // Spacing for 5% overlap: 2 * R * 0.95 = 1.9 * R
+    // This means the -85 dBm edges overlap by 5% of the diameter
+    const optimalSpacing = 2 * R * 0.95;
+
+    // Distance threshold for "already covered" (signal better than -80 dBm)
+    // At -80 dBm we have good signal, no need for another AP nearby
+    const wellCoveredRange = R * 0.8; // Approximate distance for -80 dBm
+
     // Helper: convert meters to degrees
     const midLat = coords.reduce((s, c) => s + c.lat, 0) / coords.length;
     const DEG_PER_M_LAT = 1 / 111320;
     const DEG_PER_M_LNG = 1 / (111320 * Math.cos(midLat * (Math.PI / 180)));
 
-    // Step 2: Find uncovered points within AO
-    // Generate a grid to check coverage
+    // Step 2: Generate grid to check coverage
     const lats = coords.map(c => c.lat);
     const lngs = coords.map(c => c.lng);
     const south = Math.min(...lats);
@@ -510,16 +520,15 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
         const pt = { lat, lng };
         if (!pointInPolygon(pt, coords)) continue;
 
-        // Check if covered by any existing AP
-        let isCovered = false;
+        // Find distance to nearest AP
+        let minDistToAP = Infinity;
         for (const node of allPlacedNodes) {
           const d = haversineDistance_m(pt, { lat: node.lat, lng: node.lng });
-          if (d <= R) {
-            isCovered = true;
-            break;
-          }
+          if (d < minDistToAP) minDistToAP = d;
         }
-        if (!isCovered) {
+
+        // Uncovered = beyond reliable range from all APs
+        if (minDistToAP > R) {
           uncoveredPoints.push(pt);
         }
       }
@@ -530,8 +539,8 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
       return null;
     }
 
-    // Step 3: Find the nearest existing AP to the uncovered area
-    // and place new AP at distance R from it, toward the uncovered area
+    // Step 3: Find optimal position for next AP
+    // Target: at distance ~1.9*R from nearest existing AP, toward uncovered area
 
     // Find centroid of uncovered area
     const uncoveredCentroid = {
@@ -558,26 +567,35 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
     );
 
     if (dirLen < 1) {
-      // Uncovered centroid is basically at the AP - shouldn't happen
       return uncoveredPoints[0];
     }
 
-    // Normalize direction and place new AP at distance R from nearest AP
+    // Normalize direction and place new AP at optimal spacing (1.9*R) from nearest AP
     const normLat = (dLat / DEG_PER_M_LAT) / dirLen;
     const normLng = (dLng / DEG_PER_M_LNG) / dirLen;
 
-    const newLat = nearestAP.lat + normLat * R * DEG_PER_M_LAT;
-    const newLng = nearestAP.lng + normLng * R * DEG_PER_M_LNG;
+    const newLat = nearestAP.lat + normLat * optimalSpacing * DEG_PER_M_LAT;
+    const newLng = nearestAP.lng + normLng * optimalSpacing * DEG_PER_M_LNG;
 
     const candidate = { lat: newLat, lng: newLng };
 
-    // Verify the candidate is inside the AO
+    // Verify candidate is inside AO and not too close to existing APs
     if (pointInPolygon(candidate, coords)) {
-      return candidate;
+      // Check it's not in a well-covered zone (within -80 dBm of any AP)
+      let tooClose = false;
+      for (const node of allPlacedNodes) {
+        const d = haversineDistance_m(candidate, { lat: node.lat, lng: node.lng });
+        if (d < wellCoveredRange) {
+          tooClose = true;
+          break;
+        }
+      }
+      if (!tooClose) {
+        return candidate;
+      }
     }
 
-    // If not inside AO, find the closest uncovered point inside AO
-    // that's at or near the -85 dBm edge of an existing AP
+    // Fallback: find best uncovered point at optimal spacing from nearest AP
     let bestPoint: LatLng | null = null;
     let bestScore = -Infinity;
 
@@ -589,13 +607,31 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
         if (d < nearestDist) nearestDist = d;
       }
 
-      // Best point is just beyond R (at the -85 dBm edge) but still connectable
-      // Ideal: R to 1.5R from nearest AP
-      if (nearestDist >= R && nearestDist <= R * 1.5) {
-        const score = 100 - Math.abs(nearestDist - R) / 100;
-        if (score > bestScore) {
-          bestScore = score;
+      // Skip if too close (in well-covered zone)
+      if (nearestDist < wellCoveredRange) continue;
+
+      // Best point is at or near optimal spacing (1.9*R) from nearest AP
+      // Score higher for being closer to optimal spacing
+      const distFromOptimal = Math.abs(nearestDist - optimalSpacing);
+      const score = 1000 - distFromOptimal;
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestPoint = pt;
+      }
+    }
+
+    // If no point at optimal spacing, take any uncovered point outside well-covered zone
+    if (!bestPoint) {
+      for (const pt of uncoveredPoints) {
+        let nearestDist = Infinity;
+        for (const node of allPlacedNodes) {
+          const d = haversineDistance_m(pt, { lat: node.lat, lng: node.lng });
+          if (d < nearestDist) nearestDist = d;
+        }
+        if (nearestDist >= wellCoveredRange) {
           bestPoint = pt;
+          break;
         }
       }
     }
