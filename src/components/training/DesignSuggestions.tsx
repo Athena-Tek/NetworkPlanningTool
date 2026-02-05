@@ -3,8 +3,9 @@ import { getAI } from '../../lib/ai';
 import { systemPrompt, buildUserPrompt, computeCoverageAnalysis } from '../../lib/ai/prompts';
 import { parseAIDesignResponse, type AIDesignResponse } from '../../lib/ai/parseResponse';
 import { AIError } from '../../lib/ai/errors';
-import { haversineDistance_m } from '../../lib/geo/polygon';
+import { haversineDistance_m, pointInPolygon } from '../../lib/geo/polygon';
 import { distanceForRSSI_m, reliableRSSI_dBm } from '../../lib/geo/coverage';
+import type { LatLng, AINode, AILink } from '../../state/scenario';
 import AOPMap from '../map/AOPMap';
 import CoverageChart from '../charts/CoverageChart';
 import { linkBudgetAtDistances } from '../../lib/geo/coverage';
@@ -43,6 +44,30 @@ function errorGuidance(kind: string): string {
     case 'validation': return 'The AI response was missing required fields. Try regenerating.';
     default: return 'An unexpected error occurred.';
   }
+}
+
+/**
+ * Filter AI-generated nodes to only those inside the AO boundary.
+ * Also removes links that reference filtered-out nodes.
+ */
+function filterNodesToAO(
+  nodes: AINode[],
+  links: AILink[],
+  aoCoords: LatLng[] | undefined,
+): { nodes: AINode[]; links: AILink[]; filteredCount: number } {
+  if (!aoCoords || aoCoords.length < 3) {
+    return { nodes, links, filteredCount: 0 };
+  }
+
+  const validNodes = nodes.filter(n => pointInPolygon({ lat: n.lat, lng: n.lng }, aoCoords));
+  const validNodeIds = new Set(validNodes.map(n => n.id));
+  const validLinks = links.filter(l => validNodeIds.has(l.a) && validNodeIds.has(l.b));
+
+  return {
+    nodes: validNodes,
+    links: validLinks,
+    filteredCount: nodes.length - validNodes.length,
+  };
 }
 
 /**
@@ -157,7 +182,46 @@ export default function DesignSuggestions({ scenario }: { scenario: Partial<Scen
       // Don't update state if this request was aborted
       if (controller.signal.aborted) return;
 
-      const design = parseAIDesignResponse(rawContent);
+      const parsedDesign = parseAIDesignResponse(rawContent);
+
+      // Filter nodes to only those inside the AO boundary
+      const { nodes: validNodes, links: validLinks, filteredCount } = filterNodesToAO(
+        parsedDesign.nodes,
+        parsedDesign.links,
+        scenarioRef.current.ao?.coordinates,
+      );
+
+      // Log if we had to filter out-of-bounds nodes
+      if (filteredCount > 0) {
+        console.warn(`[DesignSuggestions] Filtered ${filteredCount} AI nodes outside AO boundary`);
+      }
+
+      // If all nodes were filtered, use fallback
+      if (validNodes.length === 0 && filteredCount > 0) {
+        console.warn('[DesignSuggestions] All AI nodes were outside AO, using fallback design');
+        const fallback = buildFallbackDesign(scenarioRef.current);
+        if (fallback) {
+          fallback.rationale = `**Note:** AI placed all ${filteredCount} nodes outside the AO boundary. Using auto-generated hex grid instead.\n\n${fallback.rationale}`;
+          setResult(fallback);
+          setStatus('success');
+          setActiveDesignRef.current({
+            nodes: fallback.nodes,
+            links: fallback.links,
+            rationale: fallback.rationale,
+          });
+          setSentToMap(true);
+          return;
+        }
+      }
+
+      const design = {
+        nodes: validNodes,
+        links: validLinks,
+        rationale: filteredCount > 0
+          ? `${parsedDesign.rationale}\n\n**Note:** ${filteredCount} node(s) outside AO boundary were automatically removed.`
+          : parsedDesign.rationale,
+      };
+
       setResult(design);
       setStatus('success');
 
