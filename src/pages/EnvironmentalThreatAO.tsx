@@ -1,10 +1,10 @@
 import { useCallback } from 'react';
 import LatLngInput from '../components/forms/LatLngInput';
 import AODrawingMap from '../components/map/AODrawingMap';
-import { useScenario, AOBoundary } from '../state/scenario';
+import { useScenario, AOBoundary, AINode } from '../state/scenario';
 import { latLngToMGRS } from '../lib/geo/mgrs';
 import { ENVIRONMENT_PRESETS, type EnvironmentType } from '../lib/geo/pathloss';
-import { Trees, Trash2, Eye, EyeOff, Download } from 'lucide-react';
+import { Trees, Trash2, Eye } from 'lucide-react';
 
 export default function EnvironmentThreatAO() {
   const {
@@ -44,6 +44,20 @@ export default function EnvironmentThreatAO() {
     }
   }, [setAO, setScenario]);
 
+  // Handle design node edits (move/delete)
+  const handleDesignNodesChange = useCallback((nodes: AINode[]) => {
+    if (!activeDesign) return;
+    // Update the active design with the new nodes
+    // Also filter out links that reference deleted nodes
+    const nodeIds = new Set(nodes.map(n => n.id));
+    const validLinks = activeDesign.links.filter(l => nodeIds.has(l.a) && nodeIds.has(l.b));
+    setActiveDesign({
+      ...activeDesign,
+      nodes,
+      links: validLinks,
+    });
+  }, [activeDesign, setActiveDesign]);
+
   const currentEnv = ENVIRONMENT_PRESETS.find(p => p.key === scenario.environment) || ENVIRONMENT_PRESETS[2];
 
   return (
@@ -75,6 +89,7 @@ export default function EnvironmentThreatAO() {
           designLinks={activeDesign?.links}
           radio={scenario.radio}
           environment={scenario.environment}
+          onDesignNodesChange={handleDesignNodesChange}
         />
 
         {/* Active design indicator + controls */}
@@ -82,7 +97,8 @@ export default function EnvironmentThreatAO() {
           <div className="mt-3 p-3 bg-green-50 border border-green-200 rounded-lg">
             <div className="flex items-center justify-between">
               <div className="text-sm text-green-800">
-                <strong>Active Design:</strong> {activeDesign.nodes.length} nodes, {activeDesign.links.length} links displayed on map
+                <strong>Active Design:</strong> {activeDesign.nodes.length} nodes, {activeDesign.links.length} links
+                <span className="text-green-600 ml-2">(drag to move, click for options)</span>
               </div>
               <div className="flex items-center gap-2">
                 <button

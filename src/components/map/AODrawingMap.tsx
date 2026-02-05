@@ -2,14 +2,17 @@ import { useEffect, useRef, useCallback, useState } from 'react';
 import { MapContainer, TileLayer, Polygon, Marker, Polyline, Popup, useMap, useMapEvents } from 'react-leaflet';
 import L, { LatLngExpression } from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { Ruler, Trash2, Wifi } from 'lucide-react';
+import { Ruler, Trash2, Wifi, Plus, Check, Undo2, MapPin } from 'lucide-react';
 import type { AOBoundary, LatLng, AINode, AILink } from '../../state/scenario';
 import type { Radio } from '../../lib/geo/coverage';
+import { distanceForRSSI_m, reliableRSSI_dBm } from '../../lib/geo/coverage';
 import type { EnvironmentType } from '../../lib/geo/pathloss';
+import { haversineDistance_m, pointInPolygon } from '../../lib/geo/polygon';
 import MeasureDistance, { calculateTotalDistance, formatDistance } from './MeasureDistance';
 import CoverageOverlay from './CoverageOverlay';
 import MapFlyTo from './MapFlyTo';
 import LocationSearch from './LocationSearch';
+import { latLngToMGRS } from '../../lib/geo/mgrs';
 
 // Fix for default marker icons in Leaflet with webpack/vite
 import icon from 'leaflet/dist/images/marker-icon.png';
@@ -32,6 +35,41 @@ interface Props {
   designLinks?: AILink[];
   radio?: Radio;
   environment?: EnvironmentType;
+  onManualNodesChange?: (nodes: AINode[]) => void;
+  onDesignNodesChange?: (nodes: AINode[]) => void;
+}
+
+// AP Placement click handler component
+function APPlacer({
+  isPlacing,
+  onPlace,
+}: {
+  isPlacing: boolean;
+  onPlace: (point: LatLng) => void;
+}) {
+  const map = useMap();
+
+  useMapEvents({
+    click: (e) => {
+      if (!isPlacing) return;
+      onPlace({ lat: e.latlng.lat, lng: e.latlng.lng });
+    },
+  });
+
+  // Change cursor when placing
+  useEffect(() => {
+    const container = map.getContainer();
+    if (isPlacing) {
+      container.style.cursor = 'crosshair';
+    } else {
+      container.style.cursor = '';
+    }
+    return () => {
+      container.style.cursor = '';
+    };
+  }, [isPlacing, map]);
+
+  return null;
 }
 
 // Calculate bounds from coordinates
@@ -150,7 +188,74 @@ function FitBounds({ ao }: { ao?: AOBoundary }) {
   return null;
 }
 
-export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.5795], zoom = 4, designNodes = [], designLinks = [], radio, environment }: Props) {
+// Draggable marker with delete capability
+function DraggableNodeMarker({
+  node,
+  onMove,
+  onDelete,
+  color = 'blue',
+  label,
+}: {
+  node: AINode;
+  onMove?: (nodeId: string, lat: number, lng: number) => void;
+  onDelete?: (nodeId: string) => void;
+  color?: 'blue' | 'orange';
+  label?: string;
+}) {
+  const markerRef = useRef<L.Marker>(null);
+
+  const eventHandlers = {
+    dragend() {
+      const marker = markerRef.current;
+      if (marker && onMove) {
+        const pos = marker.getLatLng();
+        onMove(node.id, pos.lat, pos.lng);
+      }
+    },
+  };
+
+  const colorClass = color === 'orange' ? 'text-orange-600' : 'text-blue-600';
+
+  return (
+    <Marker
+      ref={markerRef}
+      position={[node.lat, node.lng] as LatLngExpression}
+      draggable={!!onMove}
+      eventHandlers={eventHandlers}
+    >
+      <Popup>
+        <div className="space-y-2 min-w-[180px]">
+          <div className="flex items-center justify-between">
+            <span className="font-bold">{node.id}</span>
+            {label && <span className={`text-xs ${colorClass}`}>({label})</span>}
+          </div>
+          <div className="text-xs space-y-1">
+            <div>Lat: {node.lat.toFixed(6)}</div>
+            <div>Lng: {node.lng.toFixed(6)}</div>
+            {node.height_m != null && <div>Height: {node.height_m} m</div>}
+            {node.mgrs && <div>MGRS: {node.mgrs}</div>}
+          </div>
+          {onMove && (
+            <div className="text-xs text-gray-500 italic border-t pt-1">
+              Drag marker to reposition
+            </div>
+          )}
+          {onDelete && (
+            <button
+              onClick={() => onDelete(node.id)}
+              className="w-full mt-2 px-3 py-1.5 bg-red-100 text-red-700 rounded text-xs font-medium hover:bg-red-200 flex items-center justify-center gap-1"
+            >
+              <Trash2 size={12} />
+              Delete This AP
+            </button>
+          )}
+        </div>
+      </Popup>
+    </Marker>
+  );
+}
+
+export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.5795], zoom = 4, designNodes = [], designLinks = [], radio, environment, onManualNodesChange, onDesignNodesChange }: Props) {
   const [isDrawing, setIsDrawing] = useState(false);
   const [drawingPoints, setDrawingPoints] = useState<LatLng[]>([]);
   const [isMeasuring, setIsMeasuring] = useState(false);
@@ -158,14 +263,32 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
   const [flyToTarget, setFlyToTarget] = useState<[number, number] | null>(null);
   const [showCoverage, setShowCoverage] = useState(false);
 
-  // Auto-enable coverage when design nodes arrive
+  // Manual AP placement state
+  const [isPlacingAP, setIsPlacingAP] = useState(false);
+  const [manualNodes, setManualNodes] = useState<AINode[]>([]);
+  const [placementWarning, setPlacementWarning] = useState<string | null>(null);
+
+  // Combine design nodes and manual nodes for coverage display
+  const allNodes = [...designNodes, ...manualNodes];
+
+  // Auto-enable coverage when any nodes are present
   useEffect(() => {
-    if (designNodes.length > 0 && radio && environment) {
+    if (allNodes.length > 0 && radio && environment) {
       setShowCoverage(true);
-    } else if (designNodes.length === 0) {
+    } else if (allNodes.length === 0) {
       setShowCoverage(false);
     }
-  }, [designNodes, radio, environment]);
+  }, [allNodes.length, radio, environment]);
+
+  // Notify parent of manual node changes
+  useEffect(() => {
+    onManualNodesChange?.(manualNodes);
+  }, [manualNodes, onManualNodesChange]);
+
+  // Compute reliable range for display
+  const reliableRange = radio && environment
+    ? distanceForRSSI_m(radio, reliableRSSI_dBm(radio), environment)
+    : 0;
 
   // --- Drawing handlers ---
 
@@ -236,6 +359,261 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
     setFlyToTarget([lat, lng]);
   }, []);
 
+  // --- AP Placement handlers ---
+
+  const handleStartPlacingAP = useCallback(() => {
+    setIsDrawing(false);
+    setIsMeasuring(false);
+    setMeasurePoints([]);
+    setIsPlacingAP(true);
+  }, []);
+
+  const handlePlaceAP = useCallback((point: LatLng) => {
+    // Check if AO is defined
+    if (!ao?.coordinates || ao.coordinates.length < 3) {
+      setPlacementWarning('Please draw an Area of Operations first');
+      setTimeout(() => setPlacementWarning(null), 3000);
+      return;
+    }
+
+    // Check if point is inside AO
+    if (!pointInPolygon(point, ao.coordinates)) {
+      setPlacementWarning('Access Points must be placed INSIDE the Area of Operations');
+      setTimeout(() => setPlacementWarning(null), 3000);
+      return;
+    }
+
+    // Clear any previous warning
+    setPlacementWarning(null);
+
+    const nodeId = `AP${manualNodes.length + 1}`;
+    let mgrs = '';
+    try {
+      mgrs = latLngToMGRS(point.lat, point.lng, 5);
+    } catch {
+      // MGRS might fail
+    }
+
+    const newNode: AINode = {
+      id: nodeId,
+      lat: point.lat,
+      lng: point.lng,
+      height_m: 10,
+      mgrs: mgrs || undefined,
+    };
+    setManualNodes(prev => [...prev, newNode]);
+  }, [manualNodes.length, ao]);
+
+  const handleUndoAP = useCallback(() => {
+    setManualNodes(prev => prev.slice(0, -1));
+  }, []);
+
+  const handleClearManualAPs = useCallback(() => {
+    setManualNodes([]);
+  }, []);
+
+  const handleFinishPlacingAP = useCallback(() => {
+    setIsPlacingAP(false);
+  }, []);
+
+  // --- Node editing handlers (move/delete) ---
+
+  const handleMoveDesignNode = useCallback((nodeId: string, newLat: number, newLng: number) => {
+    if (!onDesignNodesChange) return;
+    const updated = designNodes.map(n =>
+      n.id === nodeId
+        ? { ...n, lat: newLat, lng: newLng, mgrs: (() => { try { return latLngToMGRS(newLat, newLng, 5); } catch { return n.mgrs; } })() }
+        : n
+    );
+    onDesignNodesChange(updated);
+  }, [designNodes, onDesignNodesChange]);
+
+  const handleDeleteDesignNode = useCallback((nodeId: string) => {
+    if (!onDesignNodesChange) return;
+    const updated = designNodes.filter(n => n.id !== nodeId);
+    onDesignNodesChange(updated);
+  }, [designNodes, onDesignNodesChange]);
+
+  const handleMoveManualNode = useCallback((nodeId: string, newLat: number, newLng: number) => {
+    setManualNodes(prev => prev.map(n =>
+      n.id === nodeId
+        ? { ...n, lat: newLat, lng: newLng, mgrs: (() => { try { return latLngToMGRS(newLat, newLng, 5); } catch { return n.mgrs; } })() }
+        : n
+    ));
+  }, []);
+
+  const handleDeleteManualNode = useCallback((nodeId: string) => {
+    setManualNodes(prev => prev.filter(n => n.id !== nodeId));
+  }, []);
+
+  // Compute mesh links for manual nodes (within 1.8× reliable range)
+  const manualLinks: AILink[] = [];
+  if (radio && environment && manualNodes.length >= 2) {
+    const linkMaxM = reliableRange * 1.8;
+    for (let i = 0; i < manualNodes.length; i++) {
+      for (let j = i + 1; j < manualNodes.length; j++) {
+        const d = haversineDistance_m(
+          { lat: manualNodes[i].lat, lng: manualNodes[i].lng },
+          { lat: manualNodes[j].lat, lng: manualNodes[j].lng },
+        );
+        if (d <= linkMaxM) {
+          manualLinks.push({ a: manualNodes[i].id, b: manualNodes[j].id });
+        }
+      }
+    }
+  }
+
+  // Find the best next AP position within the AO using proper propagation-based placement
+  // Algorithm:
+  // 1. First AP: place at AO center
+  // 2. Find -85 dBm coverage edge (reliable range R)
+  // 3. Next AP: place at distance R from nearest AP, in direction of uncovered AO area
+  // 4. Repeat until AO is covered to -85 dBm
+  const suggestNextPosition = useCallback((): LatLng | null => {
+    if (!ao?.coordinates || ao.coordinates.length < 3 || !radio || !environment) {
+      return null;
+    }
+
+    const coords = ao.coordinates;
+    const allPlacedNodes = [...designNodes, ...manualNodes];
+    const R = reliableRange; // Distance to -85 dBm signal level
+
+    // Step 1: If no nodes yet, place at AO center
+    if (allPlacedNodes.length === 0) {
+      const sumLat = coords.reduce((s, c) => s + c.lat, 0);
+      const sumLng = coords.reduce((s, c) => s + c.lng, 0);
+      return { lat: sumLat / coords.length, lng: sumLng / coords.length };
+    }
+
+    // Helper: convert meters to degrees
+    const midLat = coords.reduce((s, c) => s + c.lat, 0) / coords.length;
+    const DEG_PER_M_LAT = 1 / 111320;
+    const DEG_PER_M_LNG = 1 / (111320 * Math.cos(midLat * (Math.PI / 180)));
+
+    // Step 2: Find uncovered points within AO
+    // Generate a grid to check coverage
+    const lats = coords.map(c => c.lat);
+    const lngs = coords.map(c => c.lng);
+    const south = Math.min(...lats);
+    const north = Math.max(...lats);
+    const west = Math.min(...lngs);
+    const east = Math.max(...lngs);
+
+    const gridStepM = R / 5; // Fine grid for accurate coverage check
+    const stepLat = gridStepM * DEG_PER_M_LAT;
+    const stepLng = gridStepM * DEG_PER_M_LNG;
+
+    // Find all uncovered points (signal < -85 dBm, i.e., beyond R from all APs)
+    const uncoveredPoints: LatLng[] = [];
+    for (let lat = south; lat <= north; lat += stepLat) {
+      for (let lng = west; lng <= east; lng += stepLng) {
+        const pt = { lat, lng };
+        if (!pointInPolygon(pt, coords)) continue;
+
+        // Check if covered by any existing AP
+        let isCovered = false;
+        for (const node of allPlacedNodes) {
+          const d = haversineDistance_m(pt, { lat: node.lat, lng: node.lng });
+          if (d <= R) {
+            isCovered = true;
+            break;
+          }
+        }
+        if (!isCovered) {
+          uncoveredPoints.push(pt);
+        }
+      }
+    }
+
+    // If no uncovered points, AO is fully covered
+    if (uncoveredPoints.length === 0) {
+      return null;
+    }
+
+    // Step 3: Find the nearest existing AP to the uncovered area
+    // and place new AP at distance R from it, toward the uncovered area
+
+    // Find centroid of uncovered area
+    const uncoveredCentroid = {
+      lat: uncoveredPoints.reduce((s, p) => s + p.lat, 0) / uncoveredPoints.length,
+      lng: uncoveredPoints.reduce((s, p) => s + p.lng, 0) / uncoveredPoints.length,
+    };
+
+    // Find the AP closest to the uncovered centroid
+    let nearestAP = allPlacedNodes[0];
+    let minDist = Infinity;
+    for (const node of allPlacedNodes) {
+      const d = haversineDistance_m(uncoveredCentroid, { lat: node.lat, lng: node.lng });
+      if (d < minDist) {
+        minDist = d;
+        nearestAP = node;
+      }
+    }
+
+    // Calculate direction from nearest AP toward uncovered centroid
+    const dLat = uncoveredCentroid.lat - nearestAP.lat;
+    const dLng = uncoveredCentroid.lng - nearestAP.lng;
+    const dirLen = Math.sqrt(
+      (dLat / DEG_PER_M_LAT) ** 2 + (dLng / DEG_PER_M_LNG) ** 2
+    );
+
+    if (dirLen < 1) {
+      // Uncovered centroid is basically at the AP - shouldn't happen
+      return uncoveredPoints[0];
+    }
+
+    // Normalize direction and place new AP at distance R from nearest AP
+    const normLat = (dLat / DEG_PER_M_LAT) / dirLen;
+    const normLng = (dLng / DEG_PER_M_LNG) / dirLen;
+
+    const newLat = nearestAP.lat + normLat * R * DEG_PER_M_LAT;
+    const newLng = nearestAP.lng + normLng * R * DEG_PER_M_LNG;
+
+    const candidate = { lat: newLat, lng: newLng };
+
+    // Verify the candidate is inside the AO
+    if (pointInPolygon(candidate, coords)) {
+      return candidate;
+    }
+
+    // If not inside AO, find the closest uncovered point inside AO
+    // that's at or near the -85 dBm edge of an existing AP
+    let bestPoint: LatLng | null = null;
+    let bestScore = -Infinity;
+
+    for (const pt of uncoveredPoints) {
+      // Find distance to nearest AP
+      let nearestDist = Infinity;
+      for (const node of allPlacedNodes) {
+        const d = haversineDistance_m(pt, { lat: node.lat, lng: node.lng });
+        if (d < nearestDist) nearestDist = d;
+      }
+
+      // Best point is just beyond R (at the -85 dBm edge) but still connectable
+      // Ideal: R to 1.5R from nearest AP
+      if (nearestDist >= R && nearestDist <= R * 1.5) {
+        const score = 100 - Math.abs(nearestDist - R) / 100;
+        if (score > bestScore) {
+          bestScore = score;
+          bestPoint = pt;
+        }
+      }
+    }
+
+    return bestPoint || uncoveredPoints[0];
+  }, [ao, designNodes, manualNodes, radio, environment, reliableRange]);
+
+  // Handler for suggest button
+  const handleSuggestPosition = useCallback(() => {
+    const suggested = suggestNextPosition();
+    if (suggested) {
+      handlePlaceAP(suggested);
+    } else {
+      setPlacementWarning('No uncovered positions found within the AO');
+      setTimeout(() => setPlacementWarning(null), 3000);
+    }
+  }, [suggestNextPosition, handlePlaceAP]);
+
   // Convert AO coordinates to Leaflet format
   const aoPositions: L.LatLngExpression[] = ao?.coordinates?.map(
     c => [c.lat, c.lng] as [number, number]
@@ -250,7 +628,7 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
 
       {/* Drawing & Measurement Controls */}
       <div className="mb-3 flex flex-wrap gap-2 items-center">
-        {!isDrawing && !isMeasuring ? (
+        {!isDrawing && !isMeasuring && !isPlacingAP ? (
           <>
             <button
               onClick={handleStartDrawing}
@@ -258,6 +636,17 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
             >
               {ao ? 'Redraw AO' : 'Draw AO Polygon'}
             </button>
+            {radio && environment && (
+              <button
+                onClick={handleStartPlacingAP}
+                disabled={!ao}
+                className="px-4 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700 transition-colors font-medium flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                title={!ao ? 'Draw an AO first' : 'Click to place Access Points inside the AO'}
+              >
+                <Plus size={16} />
+                Place Access Point
+              </button>
+            )}
             <button
               onClick={handleToggleMeasure}
               className="px-4 py-2 bg-purple-600 text-white rounded-lg hover:bg-purple-700 transition-colors font-medium flex items-center gap-2"
@@ -265,7 +654,7 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
               <Ruler size={16} />
               Measure Distance
             </button>
-            {designNodes.length > 0 && radio && environment && (
+            {allNodes.length > 0 && radio && environment && (
               <button
                 onClick={() => setShowCoverage(prev => !prev)}
                 className={`px-4 py-2 rounded-lg transition-colors font-medium flex items-center gap-2 ${
@@ -286,6 +675,53 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
                 Clear AO
               </button>
             )}
+            {manualNodes.length > 0 && (
+              <button
+                onClick={handleClearManualAPs}
+                className="px-4 py-2 bg-red-100 text-red-700 rounded-lg hover:bg-red-200 transition-colors flex items-center gap-2"
+              >
+                <Trash2 size={16} />
+                Clear APs ({manualNodes.length})
+              </button>
+            )}
+          </>
+        ) : isPlacingAP ? (
+          <>
+            <div className="px-3 py-2 bg-orange-50 border border-orange-200 rounded-lg text-sm text-orange-800 font-medium">
+              APs: {manualNodes.length} — Range: {(reliableRange / 1000).toFixed(2)} km
+            </div>
+            <button
+              onClick={handleSuggestPosition}
+              disabled={!ao}
+              className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors font-medium flex items-center gap-2 disabled:opacity-50"
+              title="Auto-place AP at best uncovered location"
+            >
+              <MapPin size={16} />
+              Suggest Next
+            </button>
+            <button
+              onClick={handleUndoAP}
+              disabled={manualNodes.length === 0}
+              className="px-4 py-2 bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200 transition-colors disabled:opacity-50 flex items-center gap-2"
+            >
+              <Undo2 size={16} />
+              Undo
+            </button>
+            <button
+              onClick={handleClearManualAPs}
+              disabled={manualNodes.length === 0}
+              className="px-4 py-2 bg-orange-100 text-orange-700 rounded-lg hover:bg-orange-200 transition-colors disabled:opacity-50 flex items-center gap-2"
+            >
+              <Trash2 size={14} />
+              Clear All
+            </button>
+            <button
+              onClick={handleFinishPlacingAP}
+              className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors font-medium flex items-center gap-2"
+            >
+              <Check size={16} />
+              Done Placing
+            </button>
           </>
         ) : isDrawing ? (
           <>
@@ -343,7 +779,34 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
         )}
       </div>
 
+      {/* Placement Warning */}
+      {placementWarning && (
+        <div className="mb-3 p-3 bg-red-50 border border-red-300 rounded-lg text-sm text-red-800 font-medium">
+          {placementWarning}
+        </div>
+      )}
+
       {/* Instructions */}
+      {isPlacingAP && (
+        <div className="mb-3 p-3 bg-orange-50 border border-orange-200 rounded-lg text-sm text-orange-800">
+          <strong>Access Point Placement:</strong> Click <strong>inside the AO boundary</strong> to place an AP.
+          {!ao && (
+            <span className="ml-1 text-red-600 font-medium">Draw an AO first!</span>
+          )}
+          {ao && manualNodes.length === 0 && (
+            <span className="ml-1">
+              Start by placing your first AP, or click <strong>"Suggest Next"</strong> to auto-place at the AO center.
+            </span>
+          )}
+          {ao && manualNodes.length >= 1 && (
+            <span className="ml-1">
+              Place next AP at the <span className="text-orange-600 font-medium">edge of coverage</span> (yellow zone) with overlap for connectivity.
+              Use <strong>"Suggest Next"</strong> to auto-find uncovered areas.
+              {manualLinks.length > 0 && ` ${manualLinks.length} mesh links.`}
+            </span>
+          )}
+        </div>
+      )}
       {isDrawing && (
         <div className="mb-3 p-3 bg-amber-50 border border-amber-200 rounded-lg text-sm text-amber-800">
           <strong>Drawing Mode:</strong> Click on the map to add polygon vertices.
@@ -415,33 +878,36 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
           onAddPoint={handleAddMeasurePoint}
         />
 
-        {/* RF Coverage overlay */}
+        {/* AP Placement handler */}
+        <APPlacer
+          isPlacing={isPlacingAP}
+          onPlace={handlePlaceAP}
+        />
+
+        {/* RF Coverage overlay - shows coverage for ALL nodes (design + manual) */}
         {radio && environment && (
           <CoverageOverlay
-            nodes={designNodes}
+            nodes={allNodes}
             radio={radio}
             environment={environment}
             visible={showCoverage}
           />
         )}
 
-        {/* Design overlay — nodes and links from AI design */}
+        {/* Design overlay — nodes and links from AI design (editable) */}
         {designNodes.length > 0 && (() => {
           const byId: Record<string, AINode> = Object.fromEntries(designNodes.map(n => [n.id, n]));
           return (
             <>
               {designNodes.map(n => (
-                <Marker key={n.id} position={[n.lat, n.lng] as LatLngExpression}>
-                  <Popup>
-                    <div className="space-y-1">
-                      <div><b>{n.id}</b></div>
-                      <div>Lat: {n.lat.toFixed(6)}, Lng: {n.lng.toFixed(6)}</div>
-                      {n.height_m != null && <div>Height: {n.height_m} m</div>}
-                      {n.antenna && <div>Antenna: {n.antenna}</div>}
-                      {n.mgrs && <div>MGRS: {n.mgrs}</div>}
-                    </div>
-                  </Popup>
-                </Marker>
+                <DraggableNodeMarker
+                  key={n.id}
+                  node={n}
+                  onMove={onDesignNodesChange ? handleMoveDesignNode : undefined}
+                  onDelete={onDesignNodesChange ? handleDeleteDesignNode : undefined}
+                  color="blue"
+                  label="AI"
+                />
               ))}
               {designLinks.map((l, i) => {
                 const nodeA = byId[l.a];
@@ -452,6 +918,37 @@ export default function AODrawingMap({ ao, onAOChange, center = [39.8283, -98.57
                     key={i}
                     positions={[[nodeA.lat, nodeA.lng], [nodeB.lat, nodeB.lng]] as LatLngExpression[]}
                     pathOptions={{ color: '#059669', weight: 2, dashArray: '6, 4' }}
+                  />
+                );
+              })}
+            </>
+          );
+        })()}
+
+        {/* Manual AP overlay — nodes and links from iterative placement (editable) */}
+        {manualNodes.length > 0 && (() => {
+          const byId: Record<string, AINode> = Object.fromEntries(manualNodes.map(n => [n.id, n]));
+          return (
+            <>
+              {manualNodes.map(n => (
+                <DraggableNodeMarker
+                  key={`manual-${n.id}`}
+                  node={n}
+                  onMove={handleMoveManualNode}
+                  onDelete={handleDeleteManualNode}
+                  color="orange"
+                  label="Manual"
+                />
+              ))}
+              {manualLinks.map((l, i) => {
+                const nodeA = byId[l.a];
+                const nodeB = byId[l.b];
+                if (!nodeA || !nodeB) return null;
+                return (
+                  <Polyline
+                    key={`manual-link-${i}`}
+                    positions={[[nodeA.lat, nodeA.lng], [nodeB.lat, nodeB.lng]] as LatLngExpression[]}
+                    pathOptions={{ color: '#ea580c', weight: 2, dashArray: '6, 4' }}
                   />
                 );
               })}

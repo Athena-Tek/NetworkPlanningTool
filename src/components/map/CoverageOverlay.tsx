@@ -46,6 +46,15 @@ export default function CoverageOverlay({
     }));
   }, [radio, environment]);
 
+  // Create a custom pane for coverage circles that doesn't capture pointer events
+  useEffect(() => {
+    if (!map.getPane('coveragePane')) {
+      const pane = map.createPane('coveragePane');
+      pane.style.zIndex = '300'; // Below markers (600) and overlays (400)
+      pane.style.pointerEvents = 'none'; // Allow clicks to pass through
+    }
+  }, [map]);
+
   // Render coverage circles
   useEffect(() => {
     const group = layerGroupRef.current;
@@ -72,6 +81,7 @@ export default function CoverageOverlay({
           fillColor: band.color,
           fillOpacity: band.opacity,
           interactive: false,
+          pane: 'coveragePane', // Use custom pane that allows click-through
         });
         circle.addTo(group);
       }
